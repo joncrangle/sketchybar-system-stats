@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::{Result, bail};
 use clap::Parser;
 
@@ -48,6 +50,13 @@ pub struct Cli {
 
     #[arg(short = 'd', long, num_args = 1.., value_parser = clap::builder::PossibleValuesParser::new(ALL_DISK_FLAGS), help = "Get disk stats")]
     pub disk: Option<Vec<String>>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Limit disk stats to the volume mounted at PATH (e.g., /). All disks are combined by default"
+    )]
+    pub disk_mount: Option<PathBuf>,
 
     #[arg(short = 'g', long, num_args = 1.., value_parser = clap::builder::PossibleValuesParser::new(ALL_GPU_FLAGS), help = "Get GPU stats")]
     pub gpu: Option<Vec<String>>,
@@ -106,6 +115,10 @@ pub fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("At least one stat type must be specified, or use --all");
     }
 
+    if cli.disk_mount.is_some() && cli.disk.is_none() && !cli.all {
+        bail!("--disk-mount requires --disk or --all");
+    }
+
     Ok(())
 }
 
@@ -120,6 +133,7 @@ mod tests {
             battery: None,
             cpu: None,
             disk: None,
+            disk_mount: None,
             gpu: None,
             load: None,
             memory: None,
@@ -141,6 +155,7 @@ mod tests {
             battery: None,
             cpu: Some(vec!["usage".to_string()]),
             disk: None,
+            disk_mount: None,
             gpu: None,
             load: None,
             memory: None,
@@ -162,6 +177,7 @@ mod tests {
             battery: None,
             cpu: None,
             disk: None,
+            disk_mount: None,
             gpu: None,
             load: None,
             memory: None,
@@ -252,6 +268,18 @@ mod tests {
 
         assert_eq!(parsed.load, Some(Vec::new()));
         assert!(validate_cli(&parsed).is_ok());
+    }
+
+    #[test]
+    fn test_disk_mount_requires_disk_stats() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["stats_provider"], args].concat())
+                .expect("--disk-mount should parse")
+        };
+
+        assert!(validate_cli(&parse(&["--disk", "usage", "--disk-mount", "/"])).is_ok());
+        assert!(validate_cli(&parse(&["--all", "--disk-mount", "/"])).is_ok());
+        assert!(validate_cli(&parse(&["--cpu", "usage", "--disk-mount", "/"])).is_err());
     }
 
     #[test]

@@ -13,22 +13,29 @@ fn battery_state_name(state: State) -> &'static str {
     }
 }
 
+/// Returns whether a battery entry describes an installed battery.
+///
+/// Desktop Macs still list a battery in IOKit, but its full capacity is zero.
+fn is_installed(energy_full: f32) -> bool {
+    energy_full > 0.0
+}
+
 pub fn get_battery_stats(flags: &[&str], no_units: bool, buf: &mut String) {
     let manager = match Manager::new() {
         Ok(m) => m,
         Err(_) => return,
     };
 
-    let batteries: Vec<_> = match manager.batteries() {
-        Ok(batteries) => batteries.filter_map(Result::ok).collect(),
-        Err(_) => return,
+    let Ok(batteries) = manager.batteries() else {
+        return;
     };
 
-    if batteries.is_empty() {
+    let Some(battery) = batteries
+        .filter_map(Result::ok)
+        .find(|battery| is_installed(battery.energy_full().value))
+    else {
         return;
-    }
-
-    let battery = &batteries[0];
+    };
 
     for &flag in flags {
         match flag {
@@ -67,6 +74,12 @@ mod tests {
     #[test]
     fn test_battery_state_name_maps_paused_state() {
         assert_eq!(battery_state_name(State::Paused), "paused");
+    }
+
+    #[test]
+    fn test_is_installed_rejects_zero_capacity_placeholder() {
+        assert!(!is_installed(0.0));
+        assert!(is_installed(180_000.0));
     }
 
     #[test]
