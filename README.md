@@ -56,6 +56,7 @@ Options:
   -b, --battery <BATTERY>...  Get battery stats [possible values: percentage, remaining, state, time_to_full]
   -c, --cpu <CPU>...          Get CPU stats [possible values: count, frequency, temperature, usage]
   -d, --disk <DISK>...        Get disk stats [possible values: count, free, total, usage, used]
+      --disk-mount <PATH>     Limit disk stats to the volume mounted at PATH (e.g., /). All disks are combined by default
   -g, --gpu <GPU>...          Get GPU stats [possible values: usage]
   -l, --load [<LOAD>...]      Get load averages over 1, 5 and 15 minutes (all if none given) [possible values: one, five, fifteen]
   -m, --memory <MEMORY>...    Get memory stats [possible values: ram_available, ram_total, ram_usage, ram_used, swp_free, swp_total, swp_usage, swp_used]
@@ -91,7 +92,17 @@ stats_provider --gpu usage --load one
 
 A bare `--load` selects all three load averages. On Macs with more than one GPU, `GPU_USAGE` reports the busiest one, and it is `N/A` when no GPU reports usage.
 
-Only the stats you select are collected on each refresh, so a smaller selection does less work.
+Only the stats you select are collected on each refresh, so a smaller selection does less work. Disk stats are refreshed about every 30 seconds, or at every interval when it is longer, because reading them is slow.
+
+### Disk Usage
+
+Disk stats combine every mounted local disk, including external drives. Network shares and hidden system volumes are not counted. Use `--disk-mount` to report a single volume instead:
+
+```bash
+stats_provider --disk usage free --disk-mount /
+```
+
+The path must be the exact mount point shown by `mount`. If no local volume is mounted there, the provider prints a warning at startup and sends no `DISK_*` values until one is. Because of the 30-second refresh, it can take that long for a mounted or ejected disk to be reflected.
 
 ### Uptime Usage
 
@@ -132,11 +143,11 @@ stats_provider --cpu usage --memory ram_usage --no-units
 
 This is useful when you want to process the values programmatically or apply custom formatting in your Sketchybar configuration.
 
-Uptime also respects `--no-units`. Use `--uptime sec --no-units` for a single value in total seconds. With multiple uptime units, the values remain separated by spaces in descending unit order, such as `"1 30"` for one hour and thirty minutes.
+Uptime also respects `--no-units`. Use `--uptime sec --no-units` for a single value in total seconds. With multiple uptime units, the values remain separated by spaces in descending unit order, such as `"1 30"` for one hour and thirty minutes. Zeros after the first value are kept, so one day and five minutes with `--uptime day hour min` is `"1 0 5"`. Leading zeros are dropped, so read the values from the right: `"5"` is five minutes.
 
 ### Network Interfaces
 
-Each interface passed to `--network` must exist when the provider starts (run `ifconfig -l` to list them). The interface list is rescanned on every refresh, so an interface that goes away and comes back, such as a VPN tunnel, is picked up again automatically. While it is gone, its `NETWORK_RX_*` and `NETWORK_TX_*` values are not sent.
+Run `ifconfig -l` to list the interfaces you can pass to `--network`. If one does not exist when the provider starts, it prints a warning and keeps running. The interface list is rescanned on every refresh, so an interface that appears later or comes back, such as a VPN tunnel, is picked up automatically. While it is gone, its `NETWORK_RX_*` and `NETWORK_TX_*` values are not sent.
 
 ### Verbose Output
 
@@ -198,6 +209,8 @@ Environment variables that can be provided by the `system_stats` event
 | `SYSTEM_NAME`            | System name (i.e. Darwin)                 |
 | `UPTIME`                 | System uptime (customizable units)        |
 
+`BATTERY_*` variables are not sent on Macs without a battery.
+
 > [!NOTE]
 > System stats such as `HOST_NAME`, `SYSTEM_NAME`, and `OS_VERSION` are collected once when the provider starts and included in every update. Items that subscribe later receive them on the next update. The provider also registers `system_stats` before each trigger so it can recover after Sketchybar restarts or reloads.
 
@@ -211,6 +224,8 @@ sketchybar --add event system_stats
 # Update with path to stats_provider
 stats_provider --cpu usage --disk usage --memory ram_usage &
 ```
+
+Only one provider runs per bar. A new one waits up to 5 seconds for the previous one to stop, then exits if it is still running, so stop the old one first for changed options to take effect.
 
 Example: use `stats_provider` to add an item `disk_usage`, subscribe to the `system_stats` event and update the `disk_usage` item.
 
@@ -228,7 +243,7 @@ sketchybar --add item disk_usage right \
 ```lua
 sbar.add('event', 'system_stats')
 -- Update with path to stats_provider
-sbar.exec('killall stats_provider >/dev/null; stats_provider --cpu usage --disk usage --memory ram_usage')
+sbar.exec('killall stats_provider 2>/dev/null; stats_provider --cpu usage --disk usage --memory ram_usage')
 
 -- Subscribe and use the `DISK_USAGE` var
 local disk = sbar.add('item', 'disk', {

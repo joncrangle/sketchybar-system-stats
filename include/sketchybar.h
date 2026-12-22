@@ -28,5 +28,4 @@ sketchybar_send(const char *message, const char *bar_name, char **response);
 char *sketchybar(const char *message, const char *bar_name);
 
 void free_sketchybar_response(char *response);
-bool refresh_sketchybar_port(const char *bar_name);
 void cleanup_sketchybar(void);

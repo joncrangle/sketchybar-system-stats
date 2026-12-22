@@ -86,7 +86,7 @@ jobs:
       - name: Build release binary
         shell: bash
         run: |
-          cargo build --verbose --release ${{ env.TARGET_FLAGS }}
+          cargo build --verbose --locked --release ${{ env.TARGET_FLAGS }}
           bin="${{ env.TARGET_DIR }}/stats_provider"
           echo "BIN=$bin" >> $GITHUB_ENV
 

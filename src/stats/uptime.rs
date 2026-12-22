@@ -41,6 +41,9 @@ const TIME_UNITS: &[TimeUnit] = &[
 /// `flags` slice selects every unit. When no unit qualifies (for example all
 /// requested flags are unknown, or the duration is zero seconds), the smallest
 /// qualifying unit falls back to a zero value.
+///
+/// Zero units are skipped when units are shown. Without units, only leading zeros
+/// are skipped, so counting from the right still identifies each value's unit.
 fn format_uptime(mut uptime_secs: u64, flags: &[&str], no_units: bool, buf: &mut String) {
     let _ = write!(buf, "UPTIME=\"");
     let mut has_value = false;
@@ -49,7 +52,7 @@ fn format_uptime(mut uptime_secs: u64, flags: &[&str], no_units: bool, buf: &mut
     for unit in TIME_UNITS {
         if flags.is_empty() || flags.contains(&unit.name) {
             smallest_suffix = unit.suffix;
-            if uptime_secs >= unit.seconds {
+            if uptime_secs >= unit.seconds || (no_units && has_value) {
                 let value = uptime_secs / unit.seconds;
                 uptime_secs %= unit.seconds;
                 if has_value {
@@ -173,6 +176,27 @@ mod tests {
             format_uptime_helper(5400, &["hour", "min"], true),
             "UPTIME=\"1 30\" "
         );
+    }
+
+    #[test]
+    fn test_format_uptime_without_units_keeps_zeros_after_first_value() {
+        let flags = ["day", "hour", "min"];
+        let one_day_five_minutes = 24 * 3600 + 5 * 60;
+        let one_day_five_hours = 24 * 3600 + 5 * 3600;
+
+        assert_eq!(
+            format_uptime_helper(one_day_five_minutes, &flags, true),
+            "UPTIME=\"1 0 5\" "
+        );
+        assert_eq!(
+            format_uptime_helper(one_day_five_hours, &flags, true),
+            "UPTIME=\"1 5 0\" "
+        );
+        assert_eq!(
+            format_uptime_helper(one_day_five_minutes, &flags, false),
+            "UPTIME=\"1d 5m\" "
+        );
+        assert_eq!(format_uptime_helper(300, &flags, true), "UPTIME=\"5\" ");
     }
 
     #[test]

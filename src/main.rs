@@ -1,19 +1,36 @@
 mod cli;
+mod output;
 mod sketchybar;
 mod stats;
 
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
+use output::{err, out};
 use sketchybar::Sketchybar;
 use stats::{
     NetworkRateBaselines, get_battery_stats, get_cpu_stats, get_disk_stats, get_gpu_stats,
     get_load_stats, get_memory_stats, get_network_stats, get_system_stats, get_uptime_stats,
 };
-use sysinfo::{Components, Disks, Gpus, Networks, System};
+use sysinfo::{Components, DiskRefreshKind, Disks, Gpus, Networks, System};
+
+/// Target time between disk refreshes. Asking macOS for the available space is
+/// slow, and the answer rarely changes from one tick to the next.
+const DISK_REFRESH_SECS: u32 = 30;
+
+/// How long to wait for a previous instance to release the lock. A restart stops
+/// it just before starting this one, and it can still be collecting or sending.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Delay before the first tick when CPU usage is selected. Usage is measured
+/// between two samples, and sysinfo ignores a second one taken any sooner than
+/// its minimum interval, which would leave the average since boot.
+const CPU_USAGE_WARMUP: Duration =
+    sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.saturating_add(Duration::from_millis(50));
 
 struct ProcessedFlags<'a> {
     battery_flags: Option<Vec<&'a str>>,
@@ -34,6 +51,8 @@ struct StatsContext<'a> {
     networks: &'a mut Networks,
     components: &'a mut Components,
     network_baselines: NetworkRateBaselines,
+    /// Ticks left before the disks are refreshed again.
+    disk_refresh_countdown: u32,
 }
 
 struct StatsConfig<'a> {
@@ -60,34 +79,23 @@ fn process_cli_flags(cli: &cli::Cli) -> ProcessedFlags<'_> {
     }
 }
 
-fn validate_network_interfaces(
-    networks: &Networks,
-    requested_interfaces: &[String],
-    verbose: bool,
-) -> Result<()> {
-    if networks.is_empty() {
-        anyhow::bail!("No network interfaces available on this system");
+/// Describes the requested interfaces that do not exist, if any.
+fn missing_interfaces_warning(networks: &Networks, requested: &[String]) -> Option<String> {
+    let missing: Vec<&str> = requested
+        .iter()
+        .map(String::as_str)
+        .filter(|interface| !networks.contains_key(OsStr::new(interface)))
+        .collect();
+    if missing.is_empty() {
+        return None;
     }
 
-    for interface in requested_interfaces {
-        if !networks.contains_key(OsStr::new(interface)) {
-            let available_interfaces: Vec<String> = networks
-                .keys()
-                .map(|name| name.to_string_lossy().into_owned())
-                .collect();
-            let msg = format!(
-                "Network interface '{}' not found. Available interfaces: {}",
-                interface,
-                available_interfaces.join(", ")
-            );
-            if verbose {
-                eprintln!("Warning: {}", msg);
-            }
-            anyhow::bail!("{}", msg);
-        }
-    }
-
-    Ok(())
+    let available: Vec<_> = networks.keys().map(|name| name.to_string_lossy()).collect();
+    Some(format!(
+        "network interfaces not found: {}; their stats are sent once they appear. Available interfaces: {}",
+        missing.join(", "),
+        available.join(", ")
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -110,9 +118,23 @@ async fn get_stats(cli: &cli::Cli, sketchybar: &Sketchybar) -> Result<()> {
     let mut networks = Networks::new().context("Failed to initialize network stats")?;
     let mut components = Components::new().context("Failed to initialize component stats")?;
 
-    if let Some(network_flags) = &cli.network {
-        networks.refresh(false);
-        validate_network_interfaces(&networks, network_flags, cli.verbose)?;
+    // A missing interface or volume may show up later, so only warn about it.
+    if let Some(requested) = &cli.network {
+        networks.refresh(true);
+        if let Some(warning) = missing_interfaces_warning(&networks, requested) {
+            err!("Warning: {warning}");
+        }
+    }
+    let mut disk_refresh_countdown = 0;
+    if let Some(mount) = &cli.disk_mount {
+        refresh_disks(&mut disks);
+        disk_refresh_countdown = disk_refresh_ticks(cli.interval);
+        if !disks.iter().any(|disk| disk.mount_point() == mount) {
+            err!(
+                "Warning: no local volume found at '{}'; disk stats are sent once one is mounted there",
+                mount.display()
+            );
+        }
     }
 
     let mut message_buffer = String::with_capacity(512);
@@ -131,6 +153,7 @@ async fn get_stats(cli: &cli::Cli, sketchybar: &Sketchybar) -> Result<()> {
         networks: &mut networks,
         components: &mut components,
         network_baselines: NetworkRateBaselines::default(),
+        disk_refresh_countdown,
     };
 
     run_stats_loop(cli, sketchybar, &config, &mut context, &mut message_buffer).await
@@ -146,7 +169,10 @@ async fn run_stats_loop(
 ) -> Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("Failed to register SIGTERM handler")?;
-    let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(cli.interval.into()));
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + first_tick_delay(config.refresh_kind),
+        Duration::from_secs(cli.interval.into()),
+    );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -156,21 +182,21 @@ async fn run_stats_loop(
                 collect_and_send_stats(cli, sketchybar, config, context, message_buffer).await
             } => {
                 if let Err(e) = result {
-                    eprintln!("Warning: failed to collect/send stats: {e:#}");
+                    err!("Warning: failed to collect/send stats: {e:#}");
                 }
             }
             _ = tokio::signal::ctrl_c() => {
                 if cli.verbose {
-                    println!("Received shutdown signal (SIGINT), cleaning up...");
+                    out!("Received shutdown signal (SIGINT), cleaning up...");
                 }
-                println!("SketchyBar Stats Provider is shutting down.");
+                out!("SketchyBar Stats Provider is shutting down.");
                 return Ok(());
             }
             _ = sigterm.recv() => {
                 if cli.verbose {
-                    println!("Received shutdown signal (SIGTERM), cleaning up...");
+                    out!("Received shutdown signal (SIGTERM), cleaning up...");
                 }
-                println!("SketchyBar Stats Provider is shutting down.");
+                out!("SketchyBar Stats Provider is shutting down.");
                 return Ok(());
             }
         }
@@ -187,7 +213,7 @@ async fn collect_and_send_stats(
     collect_stats_commands(cli, config, context, buf);
 
     if cli.verbose {
-        println!("Current message: {}", buf);
+        out!("Current message: {}", buf);
     }
     sketchybar
         .send_message("trigger", "system_stats", Some(buf), cli.verbose)
@@ -219,6 +245,26 @@ fn cache_system_stats(cli: &cli::Cli, flags: &ProcessedFlags<'_>) -> String {
         get_system_stats(system_flags, &mut cached);
     }
     cached
+}
+
+/// Returns how long to wait before the first tick so that it reports real values.
+fn first_tick_delay(refresh_kind: sysinfo::RefreshKind) -> Duration {
+    if refresh_kind.cpu().is_some_and(|cpu| cpu.usage()) {
+        CPU_USAGE_WARMUP
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Returns how many ticks one disk refresh covers, so that disks are refreshed
+/// about every `DISK_REFRESH_SECS`, or on every tick for longer intervals.
+fn disk_refresh_ticks(interval_secs: u32) -> u32 {
+    (DISK_REFRESH_SECS / interval_secs).max(1)
+}
+
+/// Updates the disk list and free space, skipping the I/O counters and disk kind.
+fn refresh_disks(disks: &mut Disks) {
+    disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
 }
 
 fn collect_stats_commands(
@@ -272,10 +318,14 @@ fn collect_stats_commands(
     );
 
     // Refresh only the sources the selected stats read. `refresh(true)` also picks
-    // up new interfaces, disks and GPUs and drops the ones that are gone.
+    // up new interfaces and GPUs and drops the ones that are gone.
     context.system.refresh_specifics(config.refresh_kind);
     if disk_flags.is_some() {
-        context.disks.refresh(true);
+        if context.disk_refresh_countdown == 0 {
+            refresh_disks(context.disks);
+            context.disk_refresh_countdown = disk_refresh_ticks(cli.interval);
+        }
+        context.disk_refresh_countdown -= 1;
     }
     if gpu_flags.is_some() {
         context.gpus.refresh(true);
@@ -302,7 +352,13 @@ fn collect_stats_commands(
     }
 
     if let Some(disk_flags) = disk_flags {
-        get_disk_stats(context.disks, disk_flags, cli.no_units, buf);
+        get_disk_stats(
+            context.disks,
+            cli.disk_mount.as_deref(),
+            disk_flags,
+            cli.no_units,
+            buf,
+        );
     }
 
     if let Some(gpu_flags) = gpu_flags {
@@ -364,40 +420,48 @@ fn acquire_lock_at(path: &Path) -> Result<Option<File>> {
         .open(path)
         .with_context(|| format!("Failed to open lock file {}", path.display()))?;
 
-    match file.try_lock_exclusive() {
+    match file.try_lock() {
         Ok(()) => Ok(Some(file)),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Ok(None)
-        }
-        Err(error) => {
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("Failed to lock lock file {}", path.display()))
         }
     }
 }
 
-fn acquire_lock(bar: Option<&str>) -> Result<Option<File>> {
-    let path = lock_file_path(bar);
-    acquire_lock_at(&path)
+/// Acquires the lock at `path`, retrying until `timeout` while it is held.
+async fn wait_for_lock_at(path: &Path, timeout: Duration) -> Result<Option<File>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(lock) = acquire_lock_at(path)? {
+            return Ok(Some(lock));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+    }
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = cli::parse_args();
     cli::validate_cli(&cli).context("Invalid CLI arguments")?;
 
-    let _lock = match acquire_lock(cli.bar.as_deref())? {
+    let lock_path = lock_file_path(cli.bar.as_deref());
+    let _lock = match wait_for_lock_at(&lock_path, LOCK_TIMEOUT).await? {
         Some(lock) => lock,
         None => {
-            eprintln!("another stats_provider instance is already running; exiting");
+            err!("another stats_provider instance is already running; exiting");
             return Ok(());
         }
     };
 
-    println!("SketchyBar Stats Provider is running.");
+    out!("SketchyBar Stats Provider is running.");
 
     if cli.verbose {
-        println!("Stats Provider CLI: {cli:?}");
+        out!("Stats Provider CLI: {cli:?}");
     }
     let sketchybar =
         Sketchybar::new(cli.bar.as_deref()).context("Failed to create Sketchybar instance")?;
@@ -465,6 +529,26 @@ mod tests {
         let _ = std::fs::remove_file(test_path);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_wait_for_lock_at_takes_over_once_released() {
+        let path = std::env::temp_dir().join(format!(
+            "test_stats_provider_lock_wait_{}.lock",
+            std::process::id()
+        ));
+        let held = acquire_lock_at(&path).unwrap().expect("clean path");
+
+        let timed_out = wait_for_lock_at(&path, Duration::from_millis(100)).await;
+        assert!(timed_out.unwrap().is_none(), "lock is still held");
+
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        };
+        let (acquired, ()) = tokio::join!(wait_for_lock_at(&path, LOCK_TIMEOUT), release);
+        assert!(acquired.unwrap().is_some(), "lock was released in time");
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn test_process_cli_flags() {
         let cli = cli::Cli {
@@ -472,6 +556,7 @@ mod tests {
             battery: None,
             cpu: Some(vec!["usage".to_string()]),
             disk: None,
+            disk_mount: None,
             gpu: None,
             load: None,
             memory: Some(vec!["ram_total".to_string()]),
@@ -500,6 +585,7 @@ mod tests {
             battery: None,
             cpu: Some(cpu_flags),
             disk: None,
+            disk_mount: None,
             gpu: None,
             load: None,
             memory: None,
@@ -595,6 +681,7 @@ mod tests {
             networks: &mut networks,
             components: &mut components,
             network_baselines: NetworkRateBaselines::default(),
+            disk_refresh_countdown: 0,
         };
         let mut buf = String::new();
 
@@ -627,6 +714,7 @@ mod tests {
             networks: &mut networks,
             components: &mut components,
             network_baselines: NetworkRateBaselines::default(),
+            disk_refresh_countdown: 0,
         };
         let mut buf = String::new();
 
@@ -640,13 +728,74 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_network_interfaces_rejects_unknown() {
+    fn test_missing_interfaces_warning_names_only_missing_interfaces() {
         let networks = Networks::new_with_refreshed_list().unwrap();
-        let requested = vec!["definitely-not-an-interface-xyz".to_string()];
+        let present = "lo0".to_string();
+        let missing = "definitely-not-an-interface-xyz".to_string();
 
-        let result = validate_network_interfaces(&networks, &requested, false);
+        assert_eq!(
+            missing_interfaces_warning(&networks, std::slice::from_ref(&present)),
+            None
+        );
+        let warning = missing_interfaces_warning(&networks, &[present, missing])
+            .expect("a warning for the missing interface");
+        assert!(
+            warning.starts_with("network interfaces not found: definitely-not-an-interface-xyz;"),
+            "{warning}"
+        );
+    }
 
-        assert!(result.is_err());
+    #[test]
+    fn test_first_tick_delay_only_waits_for_cpu_usage() {
+        let usage = stats::build_refresh_kind(Some(&["usage"]), None);
+        let count = stats::build_refresh_kind(Some(&["count"]), None);
+
+        assert!(first_tick_delay(usage) > sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        assert_eq!(first_tick_delay(count), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_disk_refresh_ticks_covers_refresh_period() {
+        assert_eq!(disk_refresh_ticks(1), 30);
+        assert_eq!(disk_refresh_ticks(5), 6);
+        assert_eq!(disk_refresh_ticks(30), 1);
+        assert_eq!(disk_refresh_ticks(3600), 1);
+    }
+
+    #[test]
+    fn test_collect_stats_commands_refreshes_disks_once_per_period() {
+        let cli = cli::Cli::try_parse_from(["stats_provider", "--disk", "count", "-i", "10"])
+            .expect("disk count selection should parse");
+        let config = StatsConfig {
+            flags: process_cli_flags(&cli),
+            refresh_kind: sysinfo::RefreshKind::nothing(),
+            system_stats: String::new(),
+        };
+        let mut system = System::new().unwrap();
+        let mut disks = Disks::new().unwrap();
+        let mut gpus = Gpus::new().unwrap();
+        let mut networks = Networks::new().unwrap();
+        let mut components = Components::new().unwrap();
+        let mut context = StatsContext {
+            system: &mut system,
+            disks: &mut disks,
+            gpus: &mut gpus,
+            networks: &mut networks,
+            components: &mut components,
+            network_baselines: NetworkRateBaselines::default(),
+            disk_refresh_countdown: 0,
+        };
+        let mut buf = String::new();
+        let mut refreshed = Vec::new();
+
+        for _ in 0..4 {
+            // An emptied list is only repopulated by a tick that refreshes it.
+            *context.disks = Disks::new().unwrap();
+            collect_stats_commands(&cli, &config, &mut context, &mut buf);
+            refreshed.push(!context.disks.is_empty());
+        }
+
+        assert_eq!(refreshed, [true, false, false, true]);
     }
 
     #[test]
@@ -656,6 +805,7 @@ mod tests {
             battery: None,
             cpu: None,
             disk: None,
+            disk_mount: None,
             gpu: None,
             load: None,
             memory: None,
@@ -688,6 +838,7 @@ mod tests {
             networks: &mut networks,
             components: &mut components,
             network_baselines: NetworkRateBaselines::default(),
+            disk_refresh_countdown: 0,
         };
         let mut buf = String::new();
 

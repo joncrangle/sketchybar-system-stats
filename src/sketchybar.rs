@@ -1,12 +1,10 @@
 use anyhow::{Context, Result};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
-use tokio::sync::Mutex;
-use tokio::time::{Duration, Instant};
+
+use crate::output::out;
 
 // Modified from sketchybar-rs (https://github.com/johnallen3d/sketchybar-rs)
-const PORT_REFRESH_INTERVAL_SECS: u64 = 300;
-
 #[link(name = "sketchybar", kind = "static")]
 unsafe extern "C" {
     fn sketchybar_send(
@@ -15,18 +13,12 @@ unsafe extern "C" {
         response: *mut *mut c_char,
     ) -> c_int;
     fn cleanup_sketchybar();
-    fn refresh_sketchybar_port(bar_name: *const c_char) -> bool;
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DeliveryStatus {
     Acknowledged,
     SentWithoutAcknowledgment,
-}
-
-struct PortState {
-    last_refresh: Instant,
-    refresh_interval: Duration,
 }
 
 fn format_sketchybar_message(flag: &str, event: &str, payload: Option<&str>) -> String {
@@ -54,37 +46,13 @@ pub(crate) fn escape_quoted_value(value: &str) -> String {
 
 pub struct Sketchybar {
     bar_name: CString,
-    port_state: Mutex<PortState>,
 }
 
 impl Sketchybar {
     pub fn new(bar_name: Option<&str>) -> Result<Self> {
         let name = bar_name.unwrap_or("sketchybar");
         let c_string = CString::new(name).context("Failed to create CString for bar_name")?;
-        Ok(Self {
-            bar_name: c_string,
-            port_state: Mutex::new(PortState {
-                last_refresh: Instant::now(),
-                refresh_interval: Duration::from_secs(PORT_REFRESH_INTERVAL_SECS),
-            }),
-        })
-    }
-
-    async fn maybe_refresh_port(&self) -> Result<()> {
-        let mut state = self.port_state.lock().await;
-        if state.last_refresh.elapsed() >= state.refresh_interval {
-            let bar_name = self.bar_name.clone();
-            let refreshed = tokio::task::spawn_blocking(move || unsafe {
-                refresh_sketchybar_port(bar_name.as_ptr())
-            })
-            .await
-            .context("SketchyBar port refresh task failed")?;
-            if !refreshed {
-                anyhow::bail!("Failed to refresh sketchybar port");
-            }
-            state.last_refresh = Instant::now();
-        }
-        Ok(())
+        Ok(Self { bar_name: c_string })
     }
 
     pub async fn send_message(
@@ -94,8 +62,6 @@ impl Sketchybar {
         payload: Option<&str>,
         verbose: bool,
     ) -> Result<DeliveryStatus> {
-        self.maybe_refresh_port().await?;
-
         let message = format_sketchybar_message(flag, event, payload);
         let c_message =
             CString::new(message.as_str()).context("Failed to create CString for message")?;
@@ -118,7 +84,7 @@ impl Sketchybar {
                     DeliveryStatus::Acknowledged => "acknowledged",
                     DeliveryStatus::SentWithoutAcknowledgment => "no acknowledgment received",
                 };
-                println!(
+                out!(
                     "Sent to SketchyBar ({detail}): (Bar: {}): {}",
                     bar_name.to_str().unwrap_or("?"),
                     message

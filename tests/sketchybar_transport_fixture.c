@@ -264,18 +264,13 @@ static void send_routed_message(mach_port_t port, const char *bar_name,
   join_receiver(receiver, &args);
 }
 
-static void test_named_endpoints_and_refresh(void) {
+static void test_named_endpoints(void) {
   make_private_port(&alpha_port);
   make_private_port(&beta_port);
 
   send_routed_message(alpha_port, "alpha", "alpha-one");
   send_routed_message(beta_port, "beta", "beta-one");
   send_routed_message(alpha_port, "alpha", "alpha-two");
-
-  assert(refresh_sketchybar_port("beta"));
-  send_routed_message(alpha_port, "alpha", "alpha-after-beta-refresh");
-  assert(refresh_sketchybar_port("alpha"));
-  send_routed_message(beta_port, "beta", "beta-after-alpha-refresh");
   cleanup_sketchybar();
 }
 
@@ -405,7 +400,7 @@ int main(int argc, char **argv) {
   } else if (strcmp(argv[1], "delayed-reply") == 0) {
     test_delayed_ack_does_not_resend();
   } else if (strcmp(argv[1], "routing") == 0) {
-    test_named_endpoints_and_refresh();
+    test_named_endpoints();
   } else if (strcmp(argv[1], "restart") == 0) {
     test_cached_service_restart_reconnects();
   } else if (strcmp(argv[1], "oversized-name") == 0) {

@@ -306,19 +306,6 @@ char *sketchybar(const char *message, const char *bar_name) {
 
 void free_sketchybar_response(char *response) { free(response); }
 
-bool refresh_sketchybar_port(const char *bar_name) {
-  char service_name[SKETCHYBAR_SERVICE_NAME_SIZE];
-  if (!make_service_name(bar_name, service_name)) {
-    return false;
-  }
-
-  pthread_mutex_lock(&g_port_mutex);
-  release_cached_port_locked();
-  bool success = cache_service_port_locked(service_name) != MACH_PORT_NULL;
-  pthread_mutex_unlock(&g_port_mutex);
-  return success;
-}
-
 void cleanup_sketchybar(void) {
   pthread_mutex_lock(&g_port_mutex);
   release_cached_port_locked();
