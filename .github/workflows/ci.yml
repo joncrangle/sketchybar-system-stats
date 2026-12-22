@@ -1,10 +1,27 @@
 name: CI
 
+# Skip changes that cannot affect the build, since macOS runners are scarce.
 on:
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - .github/dependabot.yml
+      - .github/workflows/homebrew.yml
+      - .github/workflows/release.yml
+      - .gitignore
+      - LICENSE
+      - assets/**
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - .github/dependabot.yml
+      - .github/workflows/homebrew.yml
+      - .github/workflows/release.yml
+      - .gitignore
+      - LICENSE
+      - assets/**
 
 env:
   CARGO_TERM_COLOR: always
